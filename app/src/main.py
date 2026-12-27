@@ -1,46 +1,57 @@
 """
-- Conectar com Rotas da API
-- Rodar um Post para capturar lista de jogos
-- Enviar para o S3 (por enquanto, um json aqui)
+Ingestão (AWS Lambda): IGDB -> gêneros -> embeddings Gemini -> parquet no S3.
+
+Handler do Lambda: main.lambda_handler
+Local: python main.py  (usa LOCAL_DATA_DIR se definido, senão S3)
 """
-import requests
 import json
-import boto3
-import os
-from dotenv import load_dotenv
-from s3File import upload_file
-from genres import add_genres_to_games
+import logging
 
-load_dotenv()
+from config import Settings
+from embeddings import GeminiEmbedder
+from genres import GenreMapper
+from pipeline import IngestionPipeline
+from sources import IGDBClient
 
-CLIENT_ID = os.getenv('CLIENT_ID')
-ACCESS_TOKEN = os.getenv('ACCESS_TOKEN')
+logger = logging.getLogger(__name__)
+logging.getLogger().setLevel(logging.INFO)  # no Lambda, o root logger já tem handler
 
-def buscar_jogos():
-    url = 'https://api.igdb.com/v4/games'
-    
-    headers = {
-        'Client-ID': CLIENT_ID,
-        'Authorization': f'Bearer {ACCESS_TOKEN}',
-        'Content-Type': 'text/plain'
-    }
-    #TODO: Deixar o body dinamico, para pegar mais ou menos campos, ou mais ou menos jogos.
-    body = "fields 'name', 'summary', 'genres', 'total_rating'; limit 100;"
-    req = requests.post(url,headers=headers,data=body)
 
-    if req.status_code == 200:
-        dados = req.json()
-        dados_with_genres = add_genres_to_games(dados)
-        
-        # 3. Gerando o JSON no VS Code
-        with open('app/src/data/jogos_extraidos.json', 'w', encoding='utf-8') as f:
-            json.dump(dados_with_genres, f, ensure_ascii=False, indent=4)
-        print("Sucesso! Arquivo 'jogos_extraidos.json' gerado.")
-        
-        # Enviar para S3
-        bucket_name = os.getenv('BUCKET_NAME')
-        upload_file(bucket_name, 'app/src/data/jogos_extraidos.json')
-    else:
-        print(f"Erro: {req.status_code}")
-        print(req.text)
-buscar_jogos()
+def build_pipeline(settings: Settings) -> IngestionPipeline:
+    """Monta o pipeline com as implementações reais (composição das peças)."""
+    return IngestionPipeline(
+        source=IGDBClient(
+            client_id=settings.igdb_client_id,
+            client_secret=settings.igdb_client_secret,
+            access_token=settings.igdb_access_token,
+        ),
+        embedder=GeminiEmbedder(api_key=settings.google_api_key),
+        storage=settings.build_storage(),
+        genre_mapper=GenreMapper(),
+    )
+
+
+def _response(status: int, payload: dict) -> dict:
+    return {"statusCode": status, "body": json.dumps(payload, ensure_ascii=False)}
+
+
+def lambda_handler(event, context):
+    """Evento opcional: {"limit": 500}."""
+    limit = int((event or {}).get("limit", 500))
+    try:
+        settings = Settings.from_env()
+        games = build_pipeline(settings).run(limit=limit, key=settings.games_key)
+        return _response(200, {
+            "message": "Jogos extraídos, embedados e salvos.",
+            "jogos_carregados": len(games),
+            "destino": settings.local_data_dir or settings.bucket_name,
+        })
+    except Exception as e:
+        logger.exception("Falha na ingestão")
+        return _response(500, {"error": f"Falha na ingestão: {e}"})
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO)
+    print(json.dumps(json.loads(lambda_handler({"limit": 500}, None)["body"]),
+                     indent=2, ensure_ascii=False))
